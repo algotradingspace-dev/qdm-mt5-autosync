@@ -36,10 +36,14 @@
 .USAGE
   Run (any cadence) : powershell -ExecutionPolicy Bypass -File qdm-mt5-autosync.ps1
   Full export       :  ... qdm-mt5-autosync.ps1 -Full
+  Update only       :  ... qdm-mt5-autosync.ps1 -UpdateOnly  (QDM store update, no MT5 exports)
   Setup             :  ... qdm-mt5-autosync.ps1 -Setup    (bulk-register config symbols)
   Cleanup           :  ... qdm-mt5-autosync.ps1 -Cleanup  (delete '(n)' duplicate symbols)
   Warehouse build   :  ... qdm-mt5-autosync.ps1 -Build    (per-year shards + manifest, for other hosts)
   Skip license GUI  :  ... qdm-mt5-autosync.ps1 -NoLicenseRefresh
+  Remote MT5 import :  ... qdm-mt5-autosync.ps1 -Deliver -NoUpdate   (export, then scp into the
+                       Delivery block's RemoteWatchDir, where QdmImporterEA imports them)
+  Catch-up          :  ... qdm-mt5-autosync.ps1 -Deliver -NoUpdate -FromDate 2026.08.01
 
 .SCHEDULE (run once, elevated - adjust the script path):
   schtasks /Create /TN "QDM-MT5-AutoSync" /TR "powershell -ExecutionPolicy Bypass -File <repo>\qdm-mt5-autosync.ps1" /SC DAILY /ST 09:00 /RL HIGHEST /F
@@ -47,6 +51,7 @@
 
 param(
     [switch]$Full,
+    [switch]$UpdateOnly,         # license refresh + registry check + QDM update, then exit (no MT5 exports/reconcile)
     [switch]$Setup,
     [switch]$Cleanup,
     [switch]$Build,              # build per-year warehouse shards + manifest, then exit
@@ -58,6 +63,10 @@ param(
     [switch]$Force,              # -Redownload: skip the interactive confirmation
     [switch]$Resume,             # -Redownload: SKIP the clear, just re-run the fetch (for an interrupted refetch)
     [switch]$NoLicenseRefresh,   # skip the GUI open/verify/close pre-step
+    [switch]$Deliver,            # export into Delivery.StagingDir and send the CSVs to the remote MT5 importer (Delivery block)
+    [switch]$NoUpdate,           # skip the QDM update phase (the daily runner updates in its own step first)
+    [switch]$M1Only,             # export M1 only, no ticks (e.g. a one-symbol bar-history rebuild)
+    [string]$FromDate = "",      # export window start yyyy.MM.dd (catch-up); overrides the per-source window
     [string]$ConfigPath = "",
     [string]$OnlySource = "",    # limit run to one source, e.g. -OnlySource darwinex
     [string]$OnlySymbols = "",   # limit run to specific symbols (csv), e.g. -OnlySymbols "XAUUSD,USDJPY"
@@ -96,6 +105,33 @@ function Get-CfgVal($name, $default) {
     return $default
 }
 $Mt5Common      = Get-CfgVal "Mt5CommonOverride" (Join-Path $env:APPDATA "MetaQuotes\Terminal\Common\Files\QDM")
+
+# --- delivery to a remote MT5 importer (since 26 Nov 2026) ----------------------
+# This host has no MT5 importer. With -Deliver, exports land in a local staging
+# tree and are copied over ssh into the watch folder of QdmImporterEA on the
+# MT5 terminal that holds the custom symbols. Each file goes up as <name>.part and is
+# renamed to .csv only after its size matches, so the importer (which only
+# scans *.csv) never sees a half-copied file. The importer's status files come
+# back the same way for the reconcile pass.
+$dlv = if ($cfg.PSObject.Properties.Name -contains "Delivery") { $cfg.Delivery } else { $null }
+function Get-DlvVal($name, $default) {
+    if ($dlv -and ($dlv.PSObject.Properties.Name -contains $name) -and $null -ne $dlv.$name -and "$($dlv.$name)" -ne "") { return $dlv.$name }
+    return $default
+}
+$DeliverHost       = [string](Get-DlvVal "Host" "")
+$DeliverRemote     = ([string](Get-DlvVal "RemoteWatchDir" "")).TrimEnd('/')
+$DeliverExclude    = @(Get-DlvVal "ExcludeSymbols" @())
+$DeliverWindowDays = [int](Get-DlvVal "WindowDays" 0)
+$DeliverDrainMin   = [int](Get-DlvVal "DrainWaitMin" 180)
+$DeliverMaxPendGB  = [double](Get-DlvVal "MaxPendingGB" 20)
+$script:DeliveryFailures = 0
+if ($Deliver) {
+    $stagingDir = [string](Get-DlvVal "StagingDir" "")
+    if ($DeliverHost -eq "" -or $DeliverRemote -eq "" -or $stagingDir -eq "") {
+        Write-Error "-Deliver needs a Delivery block in config.json with Host, RemoteWatchDir and StagingDir."; exit 1
+    }
+    $Mt5Common = $stagingDir
+}
 $WindowDays     = [int](Get-CfgVal "WindowDays" 7)
 $FullFromDate   = [string]$cfg.FullFromDate
 $TickBatchSize  = [int](Get-CfgVal "TickBatchSize" 3)
@@ -156,6 +192,19 @@ if ($OnlySymbols -ne "") {
     $SourceList = @($SourceList | Where-Object { $_.M1.Count + $_.Tick.Count -gt 0 })
     if ($SourceList.Count -eq 0) { Write-Error "-OnlySymbols '$OnlySymbols' matches no configured symbols."; exit 1 }
 }
+# Delivery.ExcludeSymbols holds "source:SYMBOL" entries the remote terminal does
+# not carry (darwinex:XTIUSD: no XTIUSD_darwinex on the master, so delivering it
+# would create a new custom symbol there).
+if ($Deliver -and $DeliverExclude.Count -gt 0) {
+    foreach ($s in $SourceList) {
+        $ex = @($DeliverExclude | Where-Object { "$_" -like "$($s.Name):*" } | ForEach-Object { ("$_" -split ':', 2)[1] })
+        if ($ex.Count -gt 0) {
+            $s.M1   = @($s.M1   | Where-Object { $ex -notcontains $_ })
+            $s.Tick = @($s.Tick | Where-Object { $ex -notcontains $_ })
+        }
+    }
+}
+if ($M1Only) { foreach ($s in $SourceList) { $s.Tick = @() } }
 
 $wd = if ($cfg.PSObject.Properties.Name -contains "Watchdog") { $cfg.Watchdog } else { $null }
 function Get-WdVal($name, $default) {
@@ -227,6 +276,9 @@ foreach ($s in $SourceList) {
     $dirs += (Join-Path $outM1Root $s.Name)
     $dirs += (Join-Path $outTickRoot $s.Name)
 }
+# Modes that never export to MT5 must not create the MT5 Common\QDM tree (a host
+# without an MT5 importer, e.g. a QDM box that only delivers, should stay free of it).
+if ($UpdateOnly -or $Build -or $Publish -or $Reindex) { $dirs = @($LogDir) }
 New-Item -ItemType Directory -Force -Path $dirs | Out-Null
 
 $stamp   = Get-Date -Format "yyyyMMdd_HHmmss"
@@ -251,6 +303,21 @@ function Exit-Run { param([int]$Code = 0)
     exit $Code
 }
 trap { Remove-Item $lockFile -Force -ErrorAction SilentlyContinue; break }
+
+# Kill a process tree without letting taskkill's stderr reach PowerShell. Under
+# $ErrorActionPreference = "Stop" a "process not found" line on stderr (a child
+# already gone with its parent's /T kill) is a terminating error even with
+# 2>$null, and it aborted the whole daily run on 17-26 Nov 2026 right after the
+# licence refresh. cmd swallows the stderr, so nothing reaches PowerShell.
+function Stop-ProcessTree { param([int]$ProcessId)
+    cmd /c "taskkill /PID $ProcessId /T /F >nul 2>&1"
+}
+function Close-QdmGui {
+    foreach ($name in @('QuantDataManager', 'QuantDataManager_ui', 'QDataManager_nocheck')) {
+        Get-Process $name -ErrorAction SilentlyContinue | ForEach-Object { Stop-ProcessTree $_.Id }
+    }
+    Start-Sleep 3
+}
 
 # --- QDM license health check ------------------------------------------------
 # QDM validates a locally-stored license file at every startup. The headless CLI
@@ -288,43 +355,48 @@ function Refresh-QdmLicense {
         Write-Warning "License refresh: QuantDataManager.exe not found at $guiExe - skipping."
         return
     }
+    $uiLogDir = Join-Path $QdmDir "user\log\QuantDataManager_ui"
 
-    Write-Host "`n=== LICENSE REFRESH: opening QDM GUI to re-verify license online ===" -ForegroundColor Cyan
-    Start-Process -FilePath $guiExe -WorkingDirectory $QdmDir | Out-Null
-
-    $uiLogDir  = Join-Path $QdmDir "user\log\QuantDataManager_ui"
-    $deadline  = (Get-Date).AddSeconds($LicenseRefreshWaitSec)
-    $ok        = $false
-
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 3
-
-        # 1) window title check via the UI process main window
-        $uiProc = Get-Process QuantDataManager_ui -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($uiProc -and $uiProc.MainWindowTitle -match 'Pro version') { $ok = $true; break }
-
-        # 2) fallback: latest Electron UI log shows the Pro version title event
-        $uiLog = Get-ChildItem $uiLogDir -Filter "log_*.log" -ErrorAction SilentlyContinue |
-                 Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($uiLog) {
-            $tail = Get-Content $uiLog.FullName -Tail 40 -ErrorAction SilentlyContinue
-            if ($tail -match 'Pro version') { $ok = $true; break }
+    # Two attempts, the second with twice the wait. Never fatal: the GUI title is
+    # only a hint (since 16 Nov 2026 it reads "Free version" while qdmcli still
+    # exports), and Assert-NoLicenseFailure stops the run if the CLI itself
+    # refuses the licence.
+    $attempts = 2
+    for ($a = 1; $a -le $attempts; $a++) {
+        $wait = $LicenseRefreshWaitSec * $a
+        Write-Host "`n=== LICENSE REFRESH (attempt $a/$attempts): opening QDM GUI to re-verify license online ===" -ForegroundColor Cyan
+        $launchedAt = Get-Date
+        Start-Process -FilePath $guiExe -WorkingDirectory $QdmDir | Out-Null
+        $deadline = $launchedAt.AddSeconds($wait)
+        $ok = $false; $title = ""
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 3
+            $uiProc = Get-Process QuantDataManager_ui -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($uiProc -and $uiProc.MainWindowTitle) { $title = $uiProc.MainWindowTitle }
+            if ($title -match 'Pro version') { $ok = $true; break }
+            # fallback: this launch's Electron UI log (never an older day's log)
+            $uiLog = Get-ChildItem $uiLogDir -Filter "log_*.log" -ErrorAction SilentlyContinue |
+                     Where-Object { $_.LastWriteTime -ge $launchedAt } |
+                     Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($uiLog) {
+                $last = Get-Content $uiLog.FullName -Tail 40 -ErrorAction SilentlyContinue |
+                        Select-String -Pattern '"title":"([^"]*)"' | Select-Object -Last 1
+                if ($last) { $title = $last.Matches[0].Groups[1].Value.Trim() }
+                if ($title -match 'Pro version') { $ok = $true; break }
+            }
         }
+        if ($ok) {
+            Write-Host "License verified (GUI shows Pro version). Leaving GUI open $LicenseRefreshSettleSec s, then closing." -ForegroundColor Green
+            Start-Sleep -Seconds $LicenseRefreshSettleSec
+            Close-QdmGui
+            Write-Host "=== LICENSE REFRESH: GUI closed ===`n" -ForegroundColor Cyan
+            return
+        }
+        Write-Warning "License refresh attempt ${a}: no 'Pro version' within ${wait}s (last title seen: '$title')."
+        Close-QdmGui
+        if ($a -lt $attempts) { Start-Sleep -Seconds 20 }
     }
-
-    if ($ok) {
-        Write-Host "License verified (GUI shows Pro version). Leaving GUI open $LicenseRefreshSettleSec s, then closing." -ForegroundColor Green
-        Start-Sleep -Seconds $LicenseRefreshSettleSec
-    } else {
-        Write-Warning "License refresh: did not confirm 'Pro version' within ${LicenseRefreshWaitSec}s. License may still be invalid - the phase checks below will catch it."
-    }
-
-    # close the GUI again (QDM is single-instance; the pipeline needs it closed)
-    foreach ($name in @('QuantDataManager', 'QuantDataManager_ui', 'QDataManager_nocheck')) {
-        Get-Process $name -ErrorAction SilentlyContinue |
-            ForEach-Object { & taskkill /PID $_.Id /T /F 2>$null | Out-Null }
-    }
-    Start-Sleep 3
+    Write-Warning "License refresh not confirmed. Continuing: the qdmcli phases stop the run if the CLI refuses the licence."
     Write-Host "=== LICENSE REFRESH: GUI closed ===`n" -ForegroundColor Cyan
 }
 
@@ -364,6 +436,95 @@ function Remove-DatalessExports {
     return $n
 }
 
+# --- delivery: ssh/scp to the remote importer ----------------------------------
+# Everything goes through cmd with stdout/stderr in files: a native command's
+# stderr inside PowerShell is a terminating error under "Stop" (see
+# Stop-ProcessTree). ssh gets -n: under an sshd session it otherwise waits on stdin.
+$SshOpts = "-o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30"
+function Invoke-Remote { param([string]$Cmd)
+    $o = Join-Path $env:TEMP "qdm_remote_out.txt"
+    cmd /c "ssh -n $SshOpts $DeliverHost `"$Cmd`" > `"$o`" 2> `"$o.err`""
+    $code = $LASTEXITCODE
+    $out = @(Get-Content $o -ErrorAction SilentlyContinue)
+    return [pscustomobject]@{ Code = $code; Out = $out }
+}
+
+function Send-OneFile { param([string]$Local, [string]$RemoteDir, [string]$Name)
+    $len  = (Get-Item $Local).Length
+    $part = "$RemoteDir/$Name.part"
+    cmd /c "scp -q $SshOpts `"$Local`" `"${DeliverHost}:$part`" >nul 2>&1"
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $r = Invoke-Remote "test `$(wc -c < '$part') -eq $len && mv -f '$part' '$RemoteDir/$Name' && echo DELIVERED"
+    return ($r.Code -eq 0 -and ($r.Out -contains 'DELIVERED'))
+}
+
+# Send every CSV in a local export folder to <RemoteWatchDir>/<Tf>/<Source>/ as
+# <SYMBOL>_<Tf>_<stamp>.csv (no spaces; the stamp keeps a backfill export from
+# overwriting a daily one the importer has not consumed yet). A sent file is
+# deleted locally; a failed one stays for the next run and fails this one.
+function Send-Exports { param([string]$Folder, [string]$Tf, [string]$Source)
+    if (-not $Deliver) { return }
+    Remove-DatalessExports -Folder $Folder -MinAgeMin 0 | Out-Null
+    $files = @(Get-ChildItem $Folder -Filter *.csv -File -ErrorAction SilentlyContinue)
+    if ($files.Count -eq 0) { return }
+    $remoteDir = "$DeliverRemote/$Tf/$Source"
+    $r = Invoke-Remote "mkdir -p '$remoteDir' && echo READY"
+    if (-not ($r.Out -contains 'READY')) {
+        Write-Warning "Delivery: cannot reach ${DeliverHost}:$remoteDir (exit $($r.Code)). $($files.Count) export(s) kept in $Folder for the next run."
+        $script:DeliveryFailures += $files.Count
+        return
+    }
+    foreach ($f in $files) {
+        $base = ($f.BaseName -split '[-_ ]')[0]
+        $name = "{0}_{1}_{2}.csv" -f $base, $Tf, (Get-Date -Format "yyyyMMddHHmmssfff")
+        if (Send-OneFile -Local $f.FullName -RemoteDir $remoteDir -Name $name) {
+            Write-Host ("  delivered {0} -> {1}/{2} ({3} MB)" -f $f.Name, $remoteDir, $name, [math]::Round($f.Length / 1MB, 1))
+            Remove-Item $f.FullName -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Warning "  delivery FAILED for $($f.Name) - kept in $Folder, retried by the next run"
+            $script:DeliveryFailures++
+        }
+    }
+}
+
+# Files still waiting in the remote watch tree: @(count, bytes), or $null if unknown.
+function Get-RemotePending {
+    $r = Invoke-Remote "ls -l '$DeliverRemote'/M1/*/*.csv '$DeliverRemote'/TICK/*/*.csv 2>/dev/null | awk 'BEGIN{n=0;b=0} {n++; b+=`$5} END{print n, b}'"
+    if ($r.Code -ne 0 -or $r.Out.Count -eq 0) { return $null }
+    $parts = "$($r.Out[-1])".Trim() -split '\s+'
+    if ($parts.Count -lt 2) { return $null }
+    return @([int64]$parts[0], [int64]$parts[1])
+}
+
+# Wait until the remote importer has worked the pending pile down to MaxGB
+# (0 = until it is empty). Bounds the importer host's disk during a catch-up and gives the
+# reconcile pass fresh status files; the importer scans every 15 min.
+function Wait-RemoteDrained { param([double]$MaxGB = 0, [int]$MaxWaitMin = 0)
+    if ($MaxWaitMin -le 0) { $MaxWaitMin = $DeliverDrainMin }
+    $deadline = (Get-Date).AddMinutes($MaxWaitMin)
+    while ($true) {
+        $p = Get-RemotePending
+        if ($null -eq $p) { Write-Warning "Delivery: cannot read the remote watch folder - not waiting."; return }
+        $gb = [math]::Round($p[1] / 1GB, 2)
+        if ($p[0] -eq 0 -or ($MaxGB -gt 0 -and $gb -le $MaxGB)) { return }
+        if ((Get-Date) -gt $deadline) {
+            Write-Warning "Delivery: $($p[0]) file(s) ($gb GB) still waiting on ${DeliverHost} after $MaxWaitMin min - is QdmImporterEA running on the master terminal?"
+            return
+        }
+        Write-Host "  waiting for QdmImporterEA on ${DeliverHost}: $($p[0]) file(s), $gb GB pending..."
+        Start-Sleep -Seconds 60
+    }
+}
+
+# Bring the importer's status JSONs back for the reconcile pass.
+function Sync-RemoteStatus {
+    if (-not $Deliver) { return }
+    $local = Resolve-StatusDir
+    New-Item -ItemType Directory -Force -Path $local | Out-Null
+    cmd /c "scp -q $SshOpts `"${DeliverHost}:$DeliverRemote/status/*.json`" `"$local`" >nul 2>&1"
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Delivery: could not fetch status files from $DeliverHost - reconcile sees what it fetched last." }
+}
+
 # --- purge old archives from done\ (only relevant when the service's
 # InpDonePolicy is "move"; full tick seeds can pile up hundreds of GB) -------
 $DoneRetentionDays = [int](Get-CfgVal "DoneRetentionDays" 3)
@@ -399,6 +560,7 @@ foreach ($s in $SourceList) {
 Write-Host " Window days: $WindowDays | Full-seed from: $(if ($FullFromDate) {$FullFromDate} else {'(all history)'}) | Tick batch: $TickBatchSize" -ForegroundColor Cyan
 Write-Host " Reconcile: $ReconcileEnabled | global lag: $GlobalProviderLag d | margin: $ReconcileMarginDays d" -ForegroundColor Cyan
 Write-Host " License refresh: $(if($LicenseRefreshEnabled){'on (GUI open/verify/close pre-step)'}else{'off'})" -ForegroundColor Cyan
+if ($Deliver) { Write-Host " Delivery       : ${DeliverHost}:$DeliverRemote (staging $Mt5Common)$(if($FromDate){" from $FromDate"})$(if($M1Only){' M1 only'})" -ForegroundColor Cyan }
 Write-Host "========================================================================`n" -ForegroundColor Cyan
 
 # --- QDM is single-instance ------------------------------------------------
@@ -406,7 +568,7 @@ function Assert-QdmFree {
     $cli = Get-Process qdmcli -ErrorAction SilentlyContinue
     if ($cli) {
         Write-Warning "Stale qdmcli.exe instance(s) found (pid $($cli.Id -join ',')) - terminating."
-        $cli | ForEach-Object { & taskkill /PID $_.Id /T /F 2>$null | Out-Null }
+        $cli | ForEach-Object { Stop-ProcessTree $_.Id }
         Start-Sleep 3
     }
     $gui = Get-Process QuantDataManager, QDataManager -ErrorAction SilentlyContinue
@@ -530,7 +692,7 @@ function Invoke-QdmPhase {
             $endReason = "quiesce"; break
         }
     }
-    if (-not $p.HasExited) { & taskkill /PID $p.Id /T /F 2>$null | Out-Null; Start-Sleep 3 }
+    if (-not $p.HasExited) { Stop-ProcessTree $p.Id; Start-Sleep 3 }
 
     $confirmed = (& $CompleteCheck $log)
     switch ($endReason) {
@@ -921,7 +1083,7 @@ function Invoke-QdmExportProbe {
     $p = Start-Process -FilePath $QdmCli -ArgumentList "-run", ("file=" + $pc.Replace([char]92, [char]47)) `
          -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
     if (-not $p.WaitForExit($TimeoutMin * 60 * 1000)) {
-        & taskkill /PID $p.Id /T /F 2>$null | Out-Null
+        Stop-ProcessTree $p.Id
         Write-Warning "  $Symbol : probe timed out after $TimeoutMin min"
     }
 
@@ -1239,25 +1401,50 @@ if ($registry.Count -eq 0) {
 
 
 # PHASE 1 - update all registered symbols
+if ($NoUpdate) {
+    Write-Host "QDM update skipped (-NoUpdate)."
+} else {
 Invoke-QdmPhase -Lines @("-data action=update") -CompleteCheck $CheckUpdate `
                 -QuiesceSec $UpdateQuiesceSec -TimeoutMin $UpdateTimeoutMin -Phase "update" `
                 -ProgressPaths @((Join-Path $QdmDir "user\data\History"))
+}
+
+if ($UpdateOnly) {
+    Write-Host "`nUpdate-only run: QDM store updated; MT5 exports and reconcile skipped." -ForegroundColor Green
+    Exit-Run 0
+}
 
 # common export bits
 
 # Per-source export window: each source exports back
 # as far as its BackfillWindowDays (which must exceed ProviderLagDays) so
 # late-published provider data still falls inside the lookup before aging out.
-function Get-FromArg([object]$Source, [int]$LookbackDays) {
-    if ($Full) {
-        return if ($FullFromDate -ne "") { "datefrom=$FullFromDate " } else { "" }
-    }
-    $days = if ($LookbackDays -gt 0) { $LookbackDays } else { $Source.BackfillWindowDays }
+# Days the routine export re-covers for a source. A -Deliver run may use the
+# shorter Delivery.WindowDays (every day re-sends and re-imports that window);
+# reconcile then backfills anything older from the importer's status files.
+function Get-WindowDays([object]$Source) {
+    $days = $Source.BackfillWindowDays
+    if ($Deliver -and $DeliverWindowDays -gt 0) { $days = $DeliverWindowDays }
     if ($days -lt 1) { $days = $WindowDays }
+    return $days
+}
+
+function Get-FromArg([object]$Source, [int]$LookbackDays) {
+    if ($FromDate -ne "") { return "datefrom=$FromDate " }
+    if ($Full) {
+        if ($FullFromDate -ne "") { return "datefrom=$FullFromDate " } else { return "" }
+    }
+    $days = if ($LookbackDays -gt 0) { $LookbackDays } else { Get-WindowDays $Source }
     return "datefrom=" + (Get-Date).AddDays(-$days).ToString("yyyy.MM.dd") + " "
 }
 
 function Wait-TickFolderDrained { param([string]$Folder, [int]$MaxWaitMin = 0)
+    if ($Deliver) {
+        # send this batch, then only wait if the remote pile is over the cap
+        Send-Exports -Folder $Folder -Tf "TICK" -Source (Split-Path $Folder -Leaf)
+        Wait-RemoteDrained -MaxGB $DeliverMaxPendGB
+        return
+    }
     if ($MaxWaitMin -le 0) { $MaxWaitMin = $DrainWaitMin }
 
     # a no-data export can never be consumed; drop it before it poisons the wait
@@ -1382,6 +1569,7 @@ function Export-Range(
                         -QuiesceSec $ExportQuiesceSec -TimeoutMin $ExportTimeoutMin -Phase "backfill-m1-$($Source.Name)" `
                         -ProgressPaths @($outDirLocal)
         Remove-DatalessExports -Folder $outDirLocal -MinAgeMin 2 | Out-Null
+        Send-Exports -Folder $outDirLocal -Tf "M1" -Source $Source.Name
     }
 }
 
@@ -1393,6 +1581,7 @@ function Invoke-Reconcile([object]$SourceList) {
     $anyBackfill = $false
 
     Write-Host "`n=== RECONCILE (provider-lag aware) ===" -ForegroundColor Cyan
+    Sync-RemoteStatus
     foreach ($s in $SourceList) {
         $expected = Get-ExpectedCoverDate -Source $s
         $need = $expected.AddDays(-[double]$ReconcileMarginDays)
@@ -1402,7 +1591,8 @@ function Invoke-Reconcile([object]$SourceList) {
         # already covered by it, and re-exporting it is pure cost: a second full
         # phase plus a drain wait, usually for a range QDM has no data in - which
         # produces a CSV nothing can consume (see Remove-DatalessExports).
-        $windowStart = (Get-Date).AddDays(-$s.BackfillWindowDays).Date
+        $windowStart = (Get-Date).AddDays(-(Get-WindowDays $s)).Date
+        if ($FromDate -ne "") { $windowStart = [datetime]::ParseExact($FromDate, "yyyy.MM.dd", $null) }
 
         foreach ($tf in @("M1","TICK")) {
             $syms = if ($tf -eq "M1") { $s.M1 } else { $s.Tick }
@@ -1444,7 +1634,7 @@ function Invoke-Reconcile([object]$SourceList) {
                 })
 
                 if ($covered) {
-                    Write-Host "     already inside this run's $($s.BackfillWindowDays)-day export window - no re-export"
+                    Write-Host "     already inside this run's export window - no re-export"
                     continue
                 }
                 $key = $start.ToString("yyyy.MM.dd")
@@ -1465,7 +1655,7 @@ function Invoke-Reconcile([object]$SourceList) {
     if ($anyBackfill) {
         Write-Host "`n=== RECONCILE: re-reading status after backfill ===" -ForegroundColor Cyan
         # importer writes status asynchronously; give it a beat to consume the new files
-        Start-Sleep -Seconds 90
+        if ($Deliver) { Wait-RemoteDrained -MaxGB 0; Sync-RemoteStatus } else { Start-Sleep -Seconds 90 }
         foreach ($s in $SourceList) {
             $expected = Get-ExpectedCoverDate -Source $s
             $need = $expected.AddDays(-[double]$ReconcileMarginDays)
@@ -1505,6 +1695,7 @@ foreach ($s in $SourceList) {
                         -QuiesceSec $ExportQuiesceSec -TimeoutMin $ExportTimeoutMin -Phase "export-m1-$($s.Name)" `
                         -ProgressPaths @($outDirLocal)
         Remove-DatalessExports -Folder $outDirLocal -MinAgeMin 2 | Out-Null
+        Send-Exports -Folder $outDirLocal -Tf "M1" -Source $s.Name
     }
 
     if ($s.Tick.Count -gt 0) {
@@ -1526,11 +1717,22 @@ foreach ($s in $SourceList) {
 }
 
 # PHASE 4 + 5 - reconcile MT5 coverage and auto-backfill genuine gaps
+# (a delivery run first lets the remote importer consume what was sent, so the
+# status files reconcile reads are current)
+if ($Deliver -and $ReconcileEnabled) { Wait-RemoteDrained -MaxGB 0 }
 if ($ReconcileEnabled) { Invoke-Reconcile -SourceList $SourceList }
 
 $exported = @(Get-ChildItem $Mt5Common -Recurse -Filter "*.csv" |
               Where-Object { $_.DirectoryName -notmatch "\\done" }).Count
 Write-Host "`nDone. $exported CSV file(s) currently waiting under $Mt5Common"
 Write-Host "(imported files are handled per the service's InpDonePolicy)"
+if ($Deliver) {
+    $p = Get-RemotePending
+    if ($p) { Write-Host ("Remote watch folder on {0}: {1} file(s), {2} GB not imported yet" -f $DeliverHost, $p[0], [math]::Round($p[1] / 1GB, 2)) }
+    if ($script:DeliveryFailures -gt 0) {
+        Write-Warning "$($script:DeliveryFailures) export(s) were not delivered; they stay in $Mt5Common for the next run."
+        Exit-Run 1
+    }
+}
 
 Exit-Run 0

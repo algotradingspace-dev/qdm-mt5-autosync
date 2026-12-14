@@ -173,6 +173,17 @@ resending everything or reporting a success that didn't happen. Configure hosts
 in the `Consumers` block; target one with `-Publish -Consumer <name>`. It never
 touches QDM, so it skips the licence refresh and runs happily with the GUI open.
 
+## Remote delivery (MT5 importer on another host)
+
+If the QDM box has no MT5 terminal of its own, `-Deliver` sends the exports to one
+that does. Add a `Delivery` block to config.json (see config.example.json), then run
+`qdm-mt5-autosync.ps1 -Deliver -NoUpdate` after the update step. Exports land in
+`StagingDir` and are copied over ssh into the remote QdmImporter watch folder as
+`<name>.part`, renamed to `.csv` only once the size matches. Tick batches wait while
+more than `MaxPendingGB` is still unimported on the remote side, and the importer's
+status files are fetched back so the reconcile pass works as it does locally.
+`-FromDate yyyy.MM.dd` re-exports from a given date (catch-up), `-M1Only` skips ticks.
+
 ## Design notes & data facts
 
 **M1 for everything, ticks for the few.** MT5 computes all higher timeframes from M1, and "Every tick based on real 1-minute" covers most backtesting needs. Full tick history runs 10–20 GB *per symbol*; reserve it for symbols you genuinely test in real-tick mode. MT5 **cannot** build higher timeframes from tick data alone — M1 must always be imported alongside.
