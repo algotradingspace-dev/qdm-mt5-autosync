@@ -184,6 +184,16 @@ more than `MaxPendingGB` is still unimported on the remote side, and the importe
 status files are fetched back so the reconcile pass works as it does locally.
 `-FromDate yyyy.MM.dd` re-exports from a given date (catch-up), `-M1Only` skips ticks.
 
+**Export guard.** Before a file is sent it must run forward in time, must not start
+long before the requested date (more than one row over 4 days earlier), and must not
+be larger than (days since the requested start + 1) x `MaxMBPerDay` (300 MB ticks,
+5 MB M1 by default). QDM has been seen to answer a short tick request with a
+symbol's whole history, out of order or in order; the importer then either fails on
+the file forever or replaces years of ticks. A refused file is moved to
+`StagingDir\rejected\<TF>\<source>\` (kept 7 days), the log says
+`export REJECTED, not sent` with the reason, and the run exits 1; the next reconcile
+re-exports the range.
+
 ## Design notes & data facts
 
 **M1 for everything, ticks for the few.** MT5 computes all higher timeframes from M1, and "Every tick based on real 1-minute" covers most backtesting needs. Full tick history runs 10–20 GB *per symbol*; reserve it for symbols you genuinely test in real-tick mode. MT5 **cannot** build higher timeframes from tick data alone — M1 must always be imported alongside.

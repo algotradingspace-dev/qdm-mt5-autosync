@@ -124,13 +124,25 @@ $DeliverExclude    = @(Get-DlvVal "ExcludeSymbols" @())
 $DeliverWindowDays = [int](Get-DlvVal "WindowDays" 0)
 $DeliverDrainMin   = [int](Get-DlvVal "DrainWaitMin" 180)
 $DeliverMaxPendGB  = [double](Get-DlvVal "MaxPendingGB" 20)
+# Export guard (10 Dec 2026): size cap per day of the requested window, per timeframe.
+$DeliverMaxMBPerDay = @{ TICK = 300.0; M1 = 5.0 }
+$mbpd = Get-DlvVal "MaxMBPerDay" $null
+if ($mbpd) { foreach ($k in @("TICK", "M1")) { if ($mbpd.PSObject.Properties.Name -contains $k) { $DeliverMaxMBPerDay[$k] = [double]$mbpd.$k } } }
 $script:DeliveryFailures = 0
+$script:DeliveryRejects  = 0
 if ($Deliver) {
     $stagingDir = [string](Get-DlvVal "StagingDir" "")
     if ($DeliverHost -eq "" -or $DeliverRemote -eq "" -or $stagingDir -eq "") {
         Write-Error "-Deliver needs a Delivery block in config.json with Host, RemoteWatchDir and StagingDir."; exit 1
     }
     $Mt5Common = $stagingDir
+    # rejected exports are kept 7 days for a look, then dropped
+    $rejRoot = Join-Path $Mt5Common "rejected"
+    if (Test-Path $rejRoot) {
+        Get-ChildItem $rejRoot -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
 }
 $WindowDays     = [int](Get-CfgVal "WindowDays" 7)
 $FullFromDate   = [string]$cfg.FullFromDate
@@ -436,6 +448,102 @@ function Remove-DatalessExports {
     return $n
 }
 
+# --- export guard ---------------------------------------------------------------
+# Dec 2026: QDM was asked for one symbol's ticks from three days back and wrote
+# 15.5 GB - one row from that day, then the whole history from 2021, out of order.
+# The importer's CustomTicksReplace failed on it (err 4003) every 15 min, the file
+# sat in the watch folder, this run waited 7 h on it and the downstream store sync
+# gave up. The same night another symbol came back as its whole history IN order:
+# it imported and replaced 13 years of ticks. So before a file is sent it must
+# (1) run forward in time (no
+# jump back of more than an hour in the first rows, last row not before the first),
+# (2) when the requested start is known, not hold more than one row from over
+# 4 days before it (a lone "nearest record" row is allowed), and (3) not be larger
+# than (days since the start + 1) x Delivery.MaxMBPerDay for its timeframe.
+# Timestamps are read layout-blind, like the importer: epoch ms, "date time", or
+# date and time in two columns; yyyy.MM.dd, yyyy-MM-dd or yyyyMMdd.
+
+# A data row's time in ms ([datetime] ticks / 10000), or $null for a header/junk line.
+function Get-RowStamp { param([string]$Line)
+    if ($Line.Length -lt 8) { return $null }
+    $f = $Line -split '[,\t]'
+    if ($f[0] -match '^\d{12,}$') {
+        try { return [int64]([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$f[0]).UtcDateTime.Ticks / 10000) } catch { return $null }
+    }
+    $dt = $f[0]
+    if ($f.Count -ge 2 -and $dt -notmatch ' ' -and $f[1] -match ':') { $dt = "$dt $($f[1])" }
+    $m = [regex]::Match($dt, '^\s*((?:19|20)\d\d)[.\-/]?(\d{2})[.\-/]?(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.(\d{1,3}))?)?')
+    if (-not $m.Success) { return $null }
+    $g = $m.Groups
+    $hh = if ($g[4].Success) { [int]$g[4].Value } else { 0 }
+    $mi = if ($g[5].Success) { [int]$g[5].Value } else { 0 }
+    $ss = if ($g[6].Success) { [int]$g[6].Value } else { 0 }
+    $ms = if ($g[7].Success) { [int]($g[7].Value.PadRight(3, '0')) } else { 0 }
+    try { $t = New-Object datetime ([int]$g[1].Value), ([int]$g[2].Value), ([int]$g[3].Value), $hh, $mi, $ss, $ms } catch { return $null }
+    return [int64]($t.Ticks / 10000)
+}
+
+function ConvertFrom-RowStamp { param([int64]$Stamp)
+    return New-Object datetime ($Stamp * 10000)
+}
+
+# "" when the export may be sent, otherwise the reason it may not.
+function Test-ExportSane { param([string]$Path, [string]$Tf, [object]$From = $null, [int]$HeadRows = 5000)
+    $len = (Get-Item $Path).Length
+    if ($null -ne $From) {
+        $days = [math]::Max(1, [math]::Ceiling(((Get-Date) - [datetime]$From).TotalDays)) + 1
+        $capMB = $days * [double]$DeliverMaxMBPerDay[$Tf]
+        if ($capMB -gt 0 -and $len -gt $capMB * 1MB) {
+            return ("{0:N1} MB for a window of {1} day(s) from {2:yyyy.MM.dd} (cap {3:N0} MB)" -f ($len / 1MB), $days, $From, $capMB)
+        }
+    }
+    $oldLimit = if ($null -ne $From) { [int64](([datetime]$From).AddDays(-4).Ticks / 10000) } else { 0 }
+    $first = $null; $prev = $null; $rows = 0; $old = 0
+    $sr = [System.IO.StreamReader]::new($Path)
+    try {
+        while ($rows -lt $HeadRows -and $null -ne ($line = $sr.ReadLine())) {
+            $t = Get-RowStamp $line
+            if ($null -eq $t) { continue }
+            $rows++
+            if ($null -eq $first) { $first = $t }
+            if ($null -ne $prev -and $t -lt $prev - 3600000) {      # more than an hour back
+                return ("out of order: row {0} is {1:yyyy.MM.dd HH:mm} after {2:yyyy.MM.dd HH:mm}" -f $rows, (ConvertFrom-RowStamp $t), (ConvertFrom-RowStamp $prev))
+            }
+            if ($oldLimit -gt 0 -and $t -lt $oldLimit) { $old++ }
+            if ($t -gt $prev) { $prev = $t }
+        }
+    } finally { $sr.Dispose() }
+    if ($null -eq $first) { return "" }               # no data rows: Remove-DatalessExports' business
+    if ($old -ge 2) {
+        return ("starts at {0:yyyy.MM.dd} ({1} of the first {2} rows before {3:yyyy.MM.dd}), asked from {4:yyyy.MM.dd}" -f (ConvertFrom-RowStamp $first), $old, $rows, ([datetime]$From).AddDays(-4), $From)
+    }
+    # last data row, from the file's tail
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $take = [int][math]::Min($fs.Length, 65536)
+        [void]$fs.Seek(-$take, [System.IO.SeekOrigin]::End)
+        $buf = New-Object byte[] $take
+        $got = $fs.Read($buf, 0, $take)
+        $tail = [System.Text.Encoding]::ASCII.GetString($buf, 0, $got) -split "`r?`n"
+    } finally { $fs.Dispose() }
+    for ($i = $tail.Count - 1; $i -ge 1; $i--) {     # [0] may be a cut line
+        $t = Get-RowStamp $tail[$i]
+        if ($null -eq $t) { continue }
+        if ($t -lt $first - 3600000) {
+            return ("last row {0:yyyy.MM.dd HH:mm} is before the first {1:yyyy.MM.dd HH:mm}" -f (ConvertFrom-RowStamp $t), (ConvertFrom-RowStamp $first))
+        }
+        break
+    }
+    return ""
+}
+
+# Window start from a "datefrom=yyyy.MM.dd " argument, or $null.
+function Get-FromDateOf { param([string]$Arg)
+    $m = [regex]::Match($Arg, 'datefrom=(\d{4}\.\d{2}\.\d{2})')
+    if (-not $m.Success) { return $null }
+    return [datetime]::ParseExact($m.Groups[1].Value, "yyyy.MM.dd", $null)
+}
+
 # --- delivery: ssh/scp to the remote importer ----------------------------------
 # Everything goes through cmd with stdout/stderr in files: a native command's
 # stderr inside PowerShell is a terminating error under "Stop" (see
@@ -462,9 +570,19 @@ function Send-OneFile { param([string]$Local, [string]$RemoteDir, [string]$Name)
 # <SYMBOL>_<Tf>_<stamp>.csv (no spaces; the stamp keeps a backfill export from
 # overwriting a daily one the importer has not consumed yet). A sent file is
 # deleted locally; a failed one stays for the next run and fails this one.
-function Send-Exports { param([string]$Folder, [string]$Tf, [string]$Source)
+function Send-Exports { param([string]$Folder, [string]$Tf, [string]$Source, [object]$From = $null)
     if (-not $Deliver) { return }
     Remove-DatalessExports -Folder $Folder -MinAgeMin 0 | Out-Null
+    foreach ($f in @(Get-ChildItem $Folder -Filter *.csv -File -ErrorAction SilentlyContinue)) {
+        $why = Test-ExportSane -Path $f.FullName -Tf $Tf -From $From
+        if ($why -eq "") { continue }
+        $rejDir = Join-Path (Join-Path (Join-Path $Mt5Common "rejected") $Tf) $Source
+        New-Item -ItemType Directory -Force -Path $rejDir | Out-Null
+        $dest = Join-Path $rejDir ("{0}_{1}.csv" -f $f.BaseName, (Get-Date -Format "yyyyMMddHHmmss"))
+        Move-Item -LiteralPath $f.FullName -Destination $dest -Force
+        Write-Warning "  export REJECTED, not sent: $($f.Name) - $why. Moved to $dest (kept 7 days); reconcile re-exports the range."
+        $script:DeliveryRejects++
+    }
     $files = @(Get-ChildItem $Folder -Filter *.csv -File -ErrorAction SilentlyContinue)
     if ($files.Count -eq 0) { return }
     $remoteDir = "$DeliverRemote/$Tf/$Source"
@@ -1438,10 +1556,10 @@ function Get-FromArg([object]$Source, [int]$LookbackDays) {
     return "datefrom=" + (Get-Date).AddDays(-$days).ToString("yyyy.MM.dd") + " "
 }
 
-function Wait-TickFolderDrained { param([string]$Folder, [int]$MaxWaitMin = 0)
+function Wait-TickFolderDrained { param([string]$Folder, [int]$MaxWaitMin = 0, [object]$From = $null)
     if ($Deliver) {
         # send this batch, then only wait if the remote pile is over the cap
-        Send-Exports -Folder $Folder -Tf "TICK" -Source (Split-Path $Folder -Leaf)
+        Send-Exports -Folder $Folder -Tf "TICK" -Source (Split-Path $Folder -Leaf) -From $From
         Wait-RemoteDrained -MaxGB $DeliverMaxPendGB
         return
     }
@@ -1558,7 +1676,7 @@ function Export-Range(
                             -CompleteCheck (New-ExportCheck -Expected $batch.Count) `
                             -QuiesceSec $ExportQuiesceSec -TimeoutMin $ExportTimeoutMin -Phase "backfill-tick-$($Source.Name)" `
                             -ProgressPaths @($outDir)
-            Wait-TickFolderDrained -Folder $outDir
+            Wait-TickFolderDrained -Folder $outDir -From $FromDate
         }
     } else {
         $outDirLocal = Join-Path $outM1Root $Source.Name
@@ -1569,7 +1687,7 @@ function Export-Range(
                         -QuiesceSec $ExportQuiesceSec -TimeoutMin $ExportTimeoutMin -Phase "backfill-m1-$($Source.Name)" `
                         -ProgressPaths @($outDirLocal)
         Remove-DatalessExports -Folder $outDirLocal -MinAgeMin 2 | Out-Null
-        Send-Exports -Folder $outDirLocal -Tf "M1" -Source $Source.Name
+        Send-Exports -Folder $outDirLocal -Tf "M1" -Source $Source.Name -From $FromDate
     }
 }
 
@@ -1685,6 +1803,7 @@ function Invoke-Reconcile([object]$SourceList) {
 foreach ($s in $SourceList) {
     $tzArg = if ($s.Timezone -ne "") { "timezone=$($s.Timezone) " } else { "" }
     $winArg = Get-FromArg -Source $s -LookbackDays 0
+    $winFrom = Get-FromDateOf $winArg
 
     if ($s.M1.Count -gt 0) {
         $outDirLocal = Join-Path $outM1Root $s.Name
@@ -1695,7 +1814,7 @@ foreach ($s in $SourceList) {
                         -QuiesceSec $ExportQuiesceSec -TimeoutMin $ExportTimeoutMin -Phase "export-m1-$($s.Name)" `
                         -ProgressPaths @($outDirLocal)
         Remove-DatalessExports -Folder $outDirLocal -MinAgeMin 2 | Out-Null
-        Send-Exports -Folder $outDirLocal -Tf "M1" -Source $s.Name
+        Send-Exports -Folder $outDirLocal -Tf "M1" -Source $s.Name -From $winFrom
     }
 
     if ($s.Tick.Count -gt 0) {
@@ -1711,7 +1830,7 @@ foreach ($s in $SourceList) {
                             -CompleteCheck (New-ExportCheck -Expected $batch.Count) `
                             -QuiesceSec $ExportQuiesceSec -TimeoutMin $ExportTimeoutMin -Phase "export-tick-$($s.Name)-b$batchNum" `
                             -ProgressPaths @($outDir)
-            Wait-TickFolderDrained -Folder $outDir
+            Wait-TickFolderDrained -Folder $outDir -From $winFrom
         }
     }
 }
@@ -1723,16 +1842,19 @@ if ($Deliver -and $ReconcileEnabled) { Wait-RemoteDrained -MaxGB 0 }
 if ($ReconcileEnabled) { Invoke-Reconcile -SourceList $SourceList }
 
 $exported = @(Get-ChildItem $Mt5Common -Recurse -Filter "*.csv" |
-              Where-Object { $_.DirectoryName -notmatch "\\done" }).Count
+              Where-Object { $_.DirectoryName -notmatch "\\done" -and $_.DirectoryName -notmatch "\\rejected" }).Count
 Write-Host "`nDone. $exported CSV file(s) currently waiting under $Mt5Common"
 Write-Host "(imported files are handled per the service's InpDonePolicy)"
 if ($Deliver) {
     $p = Get-RemotePending
     if ($p) { Write-Host ("Remote watch folder on {0}: {1} file(s), {2} GB not imported yet" -f $DeliverHost, $p[0], [math]::Round($p[1] / 1GB, 2)) }
+    if ($script:DeliveryRejects -gt 0) {
+        Write-Warning "$($script:DeliveryRejects) export(s) were REJECTED by the export guard (see the warnings above); they are in $(Join-Path $Mt5Common 'rejected')."
+    }
     if ($script:DeliveryFailures -gt 0) {
         Write-Warning "$($script:DeliveryFailures) export(s) were not delivered; they stay in $Mt5Common for the next run."
-        Exit-Run 1
     }
+    if ($script:DeliveryFailures -gt 0 -or $script:DeliveryRejects -gt 0) { Exit-Run 1 }
 }
 
 Exit-Run 0

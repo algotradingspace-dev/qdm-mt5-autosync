@@ -52,7 +52,9 @@
     "MaxPendingGB": 20,
     "_MaxPendingGB_comment": "Cap on what may wait unimported on the remote host before the next tick batch is sent.",
     "ExcludeSymbols": [],
-    "_ExcludeSymbols_comment": "source:SYMBOL pairs the remote terminal does not carry, e.g. \"darwinex:XTIUSD\"."
+    "_ExcludeSymbols_comment": "source:SYMBOL pairs the remote terminal does not carry, e.g. \"darwinex:XTIUSD\".",
+    "MaxMBPerDay": { "TICK": 300, "M1": 5 },
+    "_MaxMBPerDay_comment": "Export guard: a CSV larger than (days since the requested start + 1) x this, per timeframe, is not sent. Files that run backwards in time or start long before the requested date are refused too. Refused files go to StagingDir\\rejected\\ for 7 days and the run exits 1."
   },
   "Consumers": {
     "_comment": "(Optional) Hosts that receive warehouse shards via -Publish. Transfer is a manifest diff on (path, sha256) streamed over ssh+tar, verified remotely with sha256sum, and only then recorded - so an interrupted publish resumes with the remainder instead of resending everything. Key = consumer name, used by -Publish -Consumer <name>.",
