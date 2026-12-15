@@ -39,6 +39,23 @@
     "ToYear": 0,
     "_ToYear_comment": "Last year to shard; 0 = current year. The current year's shard is always rebuilt, since it grows daily."
   },
+  "Delivery": {
+    "_comment": "(Optional) For a QDM box with no MT5 importer of its own. -Deliver exports into StagingDir and copies the CSVs over ssh into the QdmImporter watch folder of a remote MT5 terminal: each file goes up as <name>.part and is renamed to .csv once its size matches. The importer's status files come back the same way for the reconcile pass.",
+    "Host": "mt5-host",
+    "_Host_comment": "An ssh alias or user@host. Key-based auth only; -Deliver never prompts.",
+    "RemoteWatchDir": "/path/to/terminal/MQL5/Files/QDM",
+    "_RemoteWatchDir_comment": "The importer's watch root on the remote host (the folder holding M1/ and TICK/).",
+    "StagingDir": "D:\\QdmMt5Export",
+    "WindowDays": 3,
+    "_WindowDays_comment": "Routine re-export window of a -Deliver run; reconcile backfills older gaps from the importer's status files.",
+    "DrainWaitMin": 180,
+    "MaxPendingGB": 20,
+    "_MaxPendingGB_comment": "Cap on what may wait unimported on the remote host before the next tick batch is sent.",
+    "ExcludeSymbols": [],
+    "_ExcludeSymbols_comment": "source:SYMBOL pairs the remote terminal does not carry, e.g. \"darwinex:XTIUSD\".",
+    "MaxMBPerDay": { "TICK": 300, "M1": 5 },
+    "_MaxMBPerDay_comment": "Export guard: a CSV larger than (days since the requested start + 1) x this, per timeframe, is not sent. Files that run backwards in time or start long before the requested date are refused too. Refused files go to StagingDir\\rejected\\ for 7 days and the run exits 1."
+  },
   "Consumers": {
     "_comment": "(Optional) Hosts that receive warehouse shards via -Publish. Transfer is a manifest diff on (path, sha256) streamed over ssh+tar, verified remotely with sha256sum, and only then recorded - so an interrupted publish resumes with the remainder instead of resending everything. Key = consumer name, used by -Publish -Consumer <name>.",
     "backtester": {
